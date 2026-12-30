@@ -26,10 +26,10 @@ REDEEM_MIN_WAIT = timedelta(hours=24)
 LINK_VALID = timedelta(hours=24)
 
 PLANS = {
-    "free":     {"name": "FREE",     "price": 0,    "chats": 10,   "icon": "🆓"},
-    "standard": {"name": "STANDARD", "price": 299,  "chats": 150,  "icon": "⭐"},
-    "premium":  {"name": "PREMIUM",  "price": 499,  "chats": 300,  "icon": "💎"},
-    "vip":      {"name": "VIP",      "price": 4999, "chats": None, "icon": "👑"},  # None = unlimited
+    "free":     {"name": "FREE",     "price": 0,    "chats": 10,   "charts": None, "uploads": None, "icon": "🆓"},
+    "standard": {"name": "STANDARD", "price": 299,  "chats": 150,  "charts": None, "uploads": 2,    "icon": "⭐"},
+    "premium":  {"name": "PREMIUM",  "price": 499,  "chats": 300,  "charts": 5,    "uploads": 5,    "icon": "💎"},
+    "vip":      {"name": "VIP",      "price": 4999, "chats": None, "charts": None, "uploads": None, "icon": "👑"},  # None = unlimited
 }
 PAID = ("standard", "premium", "vip")
 _LEGACY_PLANS = {"gold": "standard", "platinum": "premium"}
@@ -58,6 +58,8 @@ subscriptions = Table(
     Column("period_start", String(40), nullable=False, server_default=""),
     Column("period_end", String(40), nullable=False, server_default=""),
     Column("chats_used", Integer, nullable=False, server_default="0"),
+    Column("charts_used", Integer, nullable=False, server_default="0"),
+    Column("uploads_used", Integer, nullable=False, server_default="0"),
     Column("updated_at", String(40), nullable=False, server_default=""),
     Column("billing_mode", String(16), nullable=False, server_default="manual"),
     Column("merchant_subscription_id", String(64), nullable=False, server_default=""),
@@ -98,7 +100,8 @@ def _add_missing_columns(engine) -> None:
             continue
         with engine.begin() as conn:
             for col in missing:
-                conn.execute(text(f"ALTER TABLE {tbl.name} ADD COLUMN {col.name} VARCHAR(64) NOT NULL DEFAULT ''"))
+                ddl = "INTEGER NOT NULL DEFAULT 0" if isinstance(col.type, Integer) else "VARCHAR(64) NOT NULL DEFAULT ''"
+                conn.execute(text(f"ALTER TABLE {tbl.name} ADD COLUMN {col.name} {ddl}"))
         log.info("Added %s column(s): %s", tbl.name, ", ".join(c.name for c in missing))
 
 
@@ -163,9 +166,9 @@ def get(phone: str) -> dict:
         row = conn.execute(select(subscriptions).where(subscriptions.c.phone_number == phone)).mappings().first()
         if not row:
             sub = {"phone_number": phone, "plan": "free", "period_start": _iso(now),
-                   "period_end": _iso(_add_months(now, 1)), "chats_used": 0, "updated_at": _iso(now),
-                   "billing_mode": "manual", "merchant_subscription_id": "", "phonepe_subscription_id": "",
-                   "mandate_state": "", "mandate_expires_at": "", "next_billing_at": "",
+                   "period_end": _iso(_add_months(now, 1)), "chats_used": 0, "charts_used": 0, "uploads_used": 0,
+                   "updated_at": _iso(now), "billing_mode": "manual", "merchant_subscription_id": "",
+                   "phonepe_subscription_id": "", "mandate_state": "", "mandate_expires_at": "", "next_billing_at": "",
                    "notified_order_id": "", "notified_at": ""}
             conn.execute(insert(subscriptions).values(**sub))
             return sub
@@ -177,16 +180,58 @@ def get(phone: str) -> dict:
             if m_state == "ACTIVE" and exp and now >= exp:
                 m_state = "EXPIRED"
             sub.update(plan="free", period_start=_iso(now), period_end=_iso(_add_months(now, 1)), chats_used=0,
-                       mandate_state=m_state, updated_at=_iso(now))
+                       charts_used=0, uploads_used=0, mandate_state=m_state, updated_at=_iso(now))
             conn.execute(update(subscriptions).where(subscriptions.c.phone_number == phone)
                          .values(plan="free", period_start=sub["period_start"], period_end=sub["period_end"],
-                                 chats_used=0, mandate_state=m_state, updated_at=sub["updated_at"]))
+                                 chats_used=0, charts_used=0, uploads_used=0, mandate_state=m_state,
+                                 updated_at=sub["updated_at"]))
         return sub
 
 
 def remaining(sub: dict) -> int | None:
     limit = plan_info(sub.get("plan"))["chats"]
     return None if limit is None else max(0, limit - sub["chats_used"])
+
+
+def _check_allowance(phone: str, limit_key: str, used_key: str, noun: str) -> dict | None:
+    """Return None if under the monthly limit, else a VIP upgrade payment offer."""
+    sub = get(phone)
+    p = plan_info(sub.get("plan"))
+    limit = p.get(limit_key)
+    used = int(sub.get(used_key) or 0)
+    if limit is None or used < limit:
+        return None
+    offer = payment_offer(phone, "vip")
+    msg = (f"⚠️ You have used all *{used}/{limit} {noun}* on your *{p['name']}* plan this month.\n\n"
+           "💬 You can still ask astrology questions about your saved chart, or upgrade to *👑 VIP (₹4,999/month)* "
+           "for *unlimited* horoscope generations and uploads:")
+    offer["body"] = msg
+    offer["button"] = "Upgrade to VIP"
+    offer["fallback"] = (f"{msg}\n\nTap below to upgrade:\n{offer['url']}\n\n"
+                         "_Monthly AutoPay for 3 years. Valid for 24 hours._")
+    return offer
+
+
+def check_horoscope_limit(phone: str) -> dict | None:
+    return _check_allowance(phone, "charts", "charts_used", "horoscope generations")
+
+
+def check_upload_limit(phone: str) -> dict | None:
+    return _check_allowance(phone, "uploads", "uploads_used", "horoscope uploads")
+
+
+def use_horoscope(phone: str) -> None:
+    get(phone)
+    with _engine().begin() as conn:
+        conn.execute(update(subscriptions).where(subscriptions.c.phone_number == phone)
+                     .values(charts_used=subscriptions.c.charts_used + 1, updated_at=_iso(_now())))
+
+
+def use_upload(phone: str) -> None:
+    get(phone)
+    with _engine().begin() as conn:
+        conn.execute(update(subscriptions).where(subscriptions.c.phone_number == phone)
+                     .values(uploads_used=subscriptions.c.uploads_used + 1, updated_at=_iso(_now())))
 
 
 def _chat_status_note(plan_key: str, left: int | None) -> tuple[str, bool]:
@@ -372,7 +417,7 @@ def mark_paid(token: str, gateway_ref: str, phonepe_subscription_id: str = "",
     with engine.begin() as conn:
         conn.execute(update(subscriptions).where(subscriptions.c.phone_number == pay["phone_number"])
                      .values(plan=norm_plan(pay["plan"]), period_start=_iso(now), period_end=_iso(next_end),
-                             chats_used=0, updated_at=_iso(now),
+                             chats_used=0, charts_used=0, uploads_used=0, updated_at=_iso(now),
                              billing_mode="autopay" if is_autopay else "manual",
                              merchant_subscription_id=msid,
                              phonepe_subscription_id=phonepe_subscription_id,
@@ -458,6 +503,8 @@ def mark_renewal_paid(merchant_subscription_id: str, merchant_order_id: str, gat
             period_start=_iso(now),
             period_end=_iso(next_end),
             chats_used=0,
+            charts_used=0,
+            uploads_used=0,
             mandate_state="ACTIVE" if still_valid else "COMPLETED",
             next_billing_at=_iso(next_end) if still_valid else "",
             notified_order_id="",

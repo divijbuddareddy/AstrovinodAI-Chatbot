@@ -151,10 +151,26 @@ def handle(msg: dict) -> None:
                     if hist and hist[-1].get("role") == "assistant" and hist[-1].get("message") == i18n.QUESTION_MENU_TEXT_FALLBACK:
                         reply(phone, i18n.t("type_own_question", existing.get("language")))
                         return
+                if sm.RESET_CMD.match(msg["text"]):
+                    offer = plans.check_horoscope_limit(phone)
+                    if offer:
+                        send_payment_link(phone, offer)
+                        return
+
+            if msg["media_id"]:
+                offer = plans.check_upload_limit(phone)
+                if offer:
+                    send_payment_link(phone, offer)
+                    return
 
             result = step(existing, phone, msg["profile_name"], msg["text"], msg["type"])
             customer = result.customer
             customer["last_message_id"] = mid
+            if result.action in ("finish_onboarding", "generate_horoscope"):
+                offer = plans.check_horoscope_limit(phone)
+                if offer:
+                    send_payment_link(phone, offer)
+                    return
             s.upsert_customer(customer)
 
             # A question after setup counts as one chat; when the plan's chats are used up, show the plans image instead.
@@ -512,6 +528,7 @@ def onboard(customer: dict, msg: dict) -> None:
             reply(phone, i18n.t("kundli_reading", lang), progress=True)
         caption = "" if text.startswith("Please analyse") else text
         details = ai.extract_birth_details(customer, caption, media, mime, sm.QUESTIONS.get(current, ""))
+        plans.use_upload(phone)
         _merge(customer, details)
         if details.is_birth_chart and details.chart_notes:
             customer["kundli_pdf_notes"] = details.chart_notes[:20000]
@@ -628,6 +645,7 @@ def generate_horoscope(customer: dict) -> None:
         return
     report = ai.horoscope_report(customer, chart, now_context(customer, chart))
     reply(phone, report)
+    plans.use_horoscope(phone)
     _schedule_questions_menu(phone, customer.get("last_message_id", ""))
 
 
@@ -677,3 +695,5 @@ def answer(customer: dict, msg: dict) -> None:
 
     text = ai.answer_question(customer, chart, now_ctx, history, msg["text"], media, mime)
     reply(phone, text)
+    if media:
+        plans.use_upload(phone)
